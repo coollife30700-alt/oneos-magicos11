@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Patch an upstream fahadalijaved/OneOS checkout to support Honor MagicOS 11 overlays & runtime."""
+import os
+import shutil
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def patch_display_mode_specs(oneos_root):
+    p = os.path.join(oneos_root, "switcher", "patches", "display_mode_specs.py")
+    with open(p, "r", encoding="utf-8") as f:
+        s = f.read()
+    if "HONOR_OLD" in s:
+        print("display_mode_specs.py already patched")
+        return
+
+    anchor = "def main(path):"
+    assert anchor in s, "missing main(path) in display_mode_specs.py"
+    addition = '''
+# Honor MagicOS 11 (Magic7 Pro PTP-AN10, Android 17):
+# v0 = displayToken (IBinder), v7 = DesiredDisplayModeSpecs, v9 = TAG ("LocalDisplayAdapter"),
+# v10 = DynamicDisplayInfo; v6 is immediately overwritten after :cond_af (mDevices), and v9 is
+# overwritten/unused in both branches after the log, so v6 and v9 are the scratch registers.
+HONOR_OLD = re.compile(r"""    const-string v0, "Desired display mode specs from SurfaceFlinger are null"
+
+    invoke-static \\{v9, v0\\}, Landroid/util/Slog;->w\\(Ljava/lang/String;Ljava/lang/String;\\)I
+
+    return-void
+""")
+HONOR_NEEDED = (
+    re.compile(r"invoke-virtual \\{v\\d+, v0\\}, \\S+;->getDesiredDisplayModeSpecs\\(Landroid/os/IBinder;\\)"
+               + re.escape(DS) + r"\\n\\n    move-result-object v7\\n(?:\\n|    \\.(?:line|local) [^\\n]*\\n)*    if-nez v7, "),
+    re.compile(r"iput v6, v10, Landroid/view/SurfaceControl\\$DynamicDisplayInfo;->activeColorMode:I"),
+)
+NEW_HONOR = f"""    # OneOS: no mode specs from MagicOS SurfaceFlinger without Honor display
+    # HALs; use the active mode with unrestricted ranges.
+    const-string v6, "OneOS: desired display mode specs from SurfaceFlinger are null, using the active mode"
+
+    invoke-static {{v9, v6}}, Landroid/util/Slog;->w(Ljava/lang/String;Ljava/lang/String;)I
+
+    new-instance v7, {DS}
+
+    invoke-direct {{v7}}, {DS}-><init>()V
+
+    iput-object v0, v7, {DS}->displayToken:Landroid/os/IBinder;
+
+    iget v6, v10, Landroid/view/SurfaceControl$DynamicDisplayInfo;->activeDisplayModeId:I
+
+    iput v6, v7, {DS}->defaultMode:I
+
+    const v9, 0x7f800000    # +Infinity
+
+{ranges_to_infinity_in("v7", "v6", "v9")}"""
+
+
+'''
+    s = s.replace(anchor, addition + anchor, 1)
+
+    old_dispatch = """    if len(SAMSUNG_OLD.findall(smali)) == 1 and not OLD.findall(smali):"""
+    new_dispatch = """    if len(HONOR_OLD.findall(smali)) == 1 and not OLD.findall(smali):
+        for n in HONOR_NEEDED:
+            if len(n.findall(smali)) != 1:
+                sys.exit(f"{path}: Honor registers differ ({n.pattern[:60]}...)")
+        with open(path, "w") as f:
+            f.write(HONOR_OLD.sub(lambda m: NEW_HONOR, smali))
+        print(f"patched {path} (Honor MagicOS 11 shape)")
+        return
+    if len(SAMSUNG_OLD.findall(smali)) == 1 and not OLD.findall(smali):"""
+    assert old_dispatch in s, "missing SAMSUNG_OLD dispatch in display_mode_specs.py"
+    s = s.replace(old_dispatch, new_dispatch, 1)
+
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(s)
+    print("Patched display_mode_specs.py")
+
+
+def patch_make_overlays(oneos_root):
+    p = os.path.join(oneos_root, "scripts", "make-overlays.sh")
+    with open(p, "r", encoding="utf-8") as f:
+        s = f.read()
+    if "services-magic_patched.jar" in s:
+        print("make-overlays.sh already patched")
+        return
+
+    # 1) Add services-magic.jar guard block right before vivo-services.jar block
+    vivo_anchor = 'rm -f "$OUT/vivo-services_patched.jar"'
+    assert vivo_anchor in s, "missing vivo-services anchor in make-overlays.sh"
+    magic_block = '''# Honor MagicOS 11: services-magic.jar runs in system_server; guard IOemNetd,
+# sys.powerctl, ctl.start, weaver and hyperhold swap against One UI's host.
+rm -f "$OUT/services-magic_patched.jar"
+if in_image /system/framework/services-magic.jar; then
+    "$DEBUGFS" -R "dump /system/framework/services-magic.jar $WORK/services-magic.jar" "$IMG" 2>/dev/null
+    java -jar "$APKTOOL" d -q -f -r -o "$WORK/magic" "$WORK/services-magic.jar"
+    DIRS=$(python3 -I "$ROOT/switcher/patches/honor_guards.py" "$WORK/magic")
+    java -jar "$APKTOOL" b -q -o "$WORK/magic-rebuilt.jar" "$WORK/magic"
+    cp "$WORK/services-magic.jar" "$OUT/services-magic_patched.jar"
+    for d in $DIRS; do
+        DEX="$(echo "$d" | sed 's/^smali_//; s/^smali$/classes/').dex"
+        rm -rf "$WORK/mdex" && mkdir -p "$WORK/mdex"
+        unzip -q -o "$WORK/magic-rebuilt.jar" "$DEX" -d "$WORK/mdex"
+        (cd "$WORK/mdex" && zip -q -0 "$OUT/services-magic_patched.jar" "$DEX")
+        echo "built $OUT/services-magic_patched.jar (replaced $DEX)"
+    done
+    rm -rf "$WORK/magic" "$WORK/magic-rebuilt.jar" "$WORK/mdex" "$WORK/services-magic.jar"
+fi
+
+'''
+    s = s.replace(vivo_anchor, magic_block + vivo_anchor, 1)
+
+    # 2) Include services-magic_patched.jar in check-dex.py JARS loop
+    old_jars = "vivo-services_patched.jar \\"
+    new_jars = "vivo-services_patched.jar services-magic_patched.jar \\"
+    assert old_jars in s, "missing check-dex JARS entry in make-overlays.sh"
+    s = s.replace(old_jars, new_jars, 1)
+
+    # 3) Include services-magic_patched.jar in guards.txt
+    old_g_comment = '        [ -f "$OUT/vivo-services_patched.jar" ] && echo "# vivo:'
+    new_g_comment = '        [ -f "$OUT/services-magic_patched.jar" ] && echo "# MagicOS: services-magic_patched.jar (patches/honor_guards.py: no IOemNetd/powerctl/ctl.start/weaver/hyperhold to One UI)"\n' + old_g_comment
+    assert old_g_comment in s, "missing guards.txt vivo comment"
+    s = s.replace(old_g_comment, new_g_comment, 1)
+
+    old_g_sum = '            $([ -f vivo-services_patched.jar ] && echo vivo-services_patched.jar) \\'
+    new_g_sum = '            $([ -f services-magic_patched.jar ] && echo services-magic_patched.jar) \\\n' + old_g_sum
+    assert old_g_sum in s, "missing guards.txt vivo sha256sum"
+    s = s.replace(old_g_sum, new_g_sum, 1)
+
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(s)
+    print("Patched make-overlays.sh")
+
+
+def patch_guest_prepare(oneos_root):
+    p = os.path.join(oneos_root, "switcher", "assets", "guest_prepare.sh")
+    with open(p, "r", encoding="utf-8") as f:
+        s = f.read()
+    if "services-magic_patched.jar" in s:
+        print("guest_prepare.sh already patched")
+        return
+
+    # 1) Add services-magic_patched.jar to guards.txt required check
+    old_need = '$2 == "vivo-services_patched.jar" ||'
+    new_need = '$2 == "vivo-services_patched.jar" || $2 == "services-magic_patched.jar" ||'
+    assert old_need in s, "missing vivo-services_patched.jar in guest_prepare.sh guards awk"
+    s = s.replace(old_need, new_need, 1)
+
+    # 2) Bind services-magic_patched.jar over /system/framework/services-magic.jar
+    vivo_bind = 'VSJ="$ROOTFS/system/framework/vivo-services.jar"'
+    assert vivo_bind in s, "missing VSJ bind block in guest_prepare.sh"
+    magic_bind = '''# Honor MagicOS 11: services-magic.jar runs in system_server; its guarded build
+# (patches/honor_guards.py) must be in place, or the guest does not start.
+MSJ="$ROOTFS/system/framework/services-magic.jar"
+if [ -e "$MSJ" ] || [ -L "$MSJ" ]; then
+    if [ -f "$STAGE/services-magic_patched.jar" ] && [ -f "$MSJ" ] && [ ! -L "$MSJ" ] && [ ! -L "$ROOTFS/system/framework" ]; then
+        $BB umount -l "$MSJ" 2>/dev/null || true
+        $BB mount --bind "$STAGE/services-magic_patched.jar" "$MSJ"
+    fi
+    MJ=$(stat -c %d:%i "$MSJ" 2>/dev/null)
+    if [ -z "$MJ" ] || [ "$MJ" != "$(stat -c %d:%i "$STAGE/services-magic_patched.jar" 2>/dev/null)" ] ||
+        ! awk '/^#/ { next } $2 == "services-magic_patched.jar" { f = 1 } END { exit !f }' "$STAGE/guards.txt"; then
+        echo "ERROR: the guarded services-magic.jar is not in place; not starting the guest"
+        exit 3
+    fi
+    echo "Bound services-magic_patched.jar -> $MSJ"
+fi
+
+'''
+    s = s.replace(vivo_bind, magic_bind + vivo_bind, 1)
+
+    # 3) Treat services-magic.jar like vivo-services.jar for DDC_LIGHTS=0
+    old_ddc = '[ -e "$ROOTFS/system/framework/vivo-services.jar" ]; } && DDC_LIGHTS=0'
+    new_ddc = '[ -e "$ROOTFS/system/framework/vivo-services.jar" ] || [ -e "$ROOTFS/system/framework/services-magic.jar" ]; } && DDC_LIGHTS=0'
+    if old_ddc in s:
+        s = s.replace(old_ddc, new_ddc, 1)
+
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(s)
+    print("Patched guest_prepare.sh")
+
+
+def main(oneos_root):
+    shutil.copy2(
+        os.path.join(HERE, "honor_guards.py"),
+        os.path.join(oneos_root, "switcher", "patches", "honor_guards.py"),
+    )
+    print("Copied honor_guards.py")
+    patch_display_mode_specs(oneos_root)
+    patch_make_overlays(oneos_root)
+    patch_guest_prepare(oneos_root)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("Usage: patch_oneos_for_magicos11.py <OneOS checkout dir>")
+    main(sys.argv[1])

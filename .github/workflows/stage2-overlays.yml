@@ -1,0 +1,150 @@
+name: Stage 2 - Build MagicOS 11 Overlays & Verify make-overlays.sh
+
+on:
+  workflow_dispatch:
+    inputs:
+      gsi_release_tag:
+        description: "GitHub Release tag containing split OneOS_MagicOS11_*_raw.img.gz.part*"
+        required: true
+        default: "stage1-magicos11-ptpn49"
+      build_name:
+        description: "Build name matching the Stage 1 raw GSI filename"
+        required: true
+        default: "MagicOS11_Magic7Pro_1100125"
+
+permissions:
+  contents: write
+
+jobs:
+  build-overlays:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner (keep Android build-tools & platforms)
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /usr/local/lib/android/sdk/ndk \
+            /usr/local/lib/android/sdk/ndk-bundle \
+            /usr/local/lib/android/sdk/system-images \
+            /usr/local/lib/android/sdk/emulator \
+            /usr/local/lib/android/sdk/cmake \
+            /opt/az /usr/share/swift || true
+          df -h /
+
+      - name: Install overlay build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            python3 python3-venv python3-pip \
+            e2fsprogs erofs-utils zip unzip pigz jq llvm
+
+      - name: Clone OneOS and MysticGSI (for apktool)
+        run: |
+          git clone --depth 1 https://github.com/fahadalijaved/OneOS.git OneOS
+          git clone --depth 1 https://github.com/MysticGSI/mysticgsi.git OneOS/mysticgsi
+
+      - name: Apply MagicOS 11 patches to OneOS
+        run: |
+          python3 patches/patch_oneos_for_magicos11.py OneOS
+          git -C OneOS diff --stat
+
+      - name: Download and unpack raw MagicOS 11 GSI from Stage 1 Release
+        env:
+          GSI_TAG: ${{ inputs.gsi_release_tag }}
+          BUILD_NAME: ${{ inputs.build_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p gsi_parts
+          gh release download "$GSI_TAG" --pattern "OneOS_${BUILD_NAME}_raw.img.gz*" --dir gsi_parts
+          ls -lh gsi_parts
+          cat gsi_parts/OneOS_${BUILD_NAME}_raw.img.gz.part* > magicos11.img.gz
+          rm -rf gsi_parts
+          GZ_BYTES=$(stat -c%s magicos11.img.gz)
+          GZ_SHA=$(sha256sum magicos11.img.gz | awk '{print $1}')
+          echo "GZ_BYTES=$GZ_BYTES" | tee gsi_hashes.txt
+          echo "GZ_SHA256=$GZ_SHA" | tee -a gsi_hashes.txt
+          pigz -dc magicos11.img.gz > magicos11.img
+          rm -f magicos11.img.gz
+          RAW_BYTES=$(stat -c%s magicos11.img)
+          RAW_SHA=$(sha256sum magicos11.img | awk '{print $1}')
+          echo "RAW_BYTES=$RAW_BYTES" | tee -a gsi_hashes.txt
+          echo "RAW_SHA256=$RAW_SHA" | tee -a gsi_hashes.txt
+          ls -lh magicos11.img
+          df -h /
+
+      - name: Build OneOS overlays for MagicOS 11 (make-overlays.sh)
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+        run: |
+          mkdir -p overlays_magicos11
+          set +e
+          sh OneOS/scripts/make-overlays.sh magicos11.img overlays_magicos11 2>&1 | tee make_overlays_stage2.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          echo "EXIT_CODE=$RC" | tee -a make_overlays_stage2.log
+          ls -lh overlays_magicos11 | tee overlays_list.txt
+          if [ "$RC" -ne 0 ]; then
+            echo "make-overlays.sh failed with exit code $RC"
+            exit "$RC"
+          fi
+
+      - name: Publish overlays to GitHub Release sets-magicos11 (by SHA-256)
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Also include OneOSGuest.apk from switcher/assets/guest_manager.apk if present
+          if [ -f OneOS/switcher/assets/guest_manager.apk ] && [ ! -f overlays_magicos11/OneOSGuest.apk ]; then
+            cp OneOS/switcher/assets/guest_manager.apk overlays_magicos11/OneOSGuest.apk
+          fi
+          # Remove tethering_payload.img if present (OneOS never stages guest tethering)
+          rm -f overlays_magicos11/tethering_payload.img
+
+          mkdir -p sha_assets
+          : > magicos11.sha256
+          : > magicos11.sizes.txt
+          : > magicos11.remote.txt
+          for f in $(cd overlays_magicos11 && ls -1 | sort); do
+            p="overlays_magicos11/$f"
+            [ -f "$p" ] || continue
+            h=$(sha256sum "$p" | awk '{print $1}')
+            sz=$(stat -c%s "$p")
+            echo "$h  $f" >> magicos11.sha256
+            echo "$h $sz" >> magicos11.sizes.txt
+            echo "$h gh:${{ github.repository }}:sets-magicos11" >> magicos11.remote.txt
+            cp "$p" "sha_assets/$h"
+          done
+          cp overlays_magicos11/guards.txt magicos11.guards.txt || true
+
+          TAG="sets-magicos11"
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          git push origin ":refs/tags/$TAG" 2>/dev/null || true
+          gh release create "$TAG" \
+            --title "OneOS MagicOS 11 Overlay Package Set" \
+            --notes "MagicOS 11 (Magic7 Pro 11.0.0.125) OneOS overlay files named by SHA-256 for SetDownloader." \
+            --prerelease \
+            sha_assets/* magicos11.sha256 magicos11.guards.txt magicos11.sizes.txt magicos11.remote.txt gsi_hashes.txt
+
+      - name: Upload Stage 2 logs and manifests
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: magicos11-stage2-overlays
+          path: |
+            gsi_hashes.txt
+            make_overlays_stage2.log
+            overlays_list.txt
+            magicos11.sha256
+            magicos11.guards.txt
+            magicos11.sizes.txt
+            magicos11.remote.txt
+          retention-days: 14
