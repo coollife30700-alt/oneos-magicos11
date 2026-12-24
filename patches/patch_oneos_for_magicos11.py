@@ -323,6 +323,27 @@ def patch_jumbo_matchers(oneos_root):
         print("Patched guest_app_id_offset.py (Honor MagicOS 11)")
 
 
+    # 7) guest_fp_own.py: Honor uses Lvendor/honor/hardware/biometrics/fingerprint/IFingerprint;->createSession
+    p7 = os.path.join(oneos_root, "switcher", "patches", "guest_fp_own.py")
+    with open(p7, "r", encoding="utf-8") as f:
+        s7 = f.read()
+    old7 = (
+        '                      r"Landroid/hardware/biometrics/fingerprint/IFingerprint;->createSession\\(IIL"\n'
+        '                      r"android/hardware/biometrics/fingerprint/ISessionCallback;\\)"\n'
+        '                      r"Landroid/hardware/biometrics/fingerprint/ISession;$"'
+    )
+    new7 = (
+        '                      r"L(?:android|vendor/honor)/hardware/biometrics/fingerprint/IFingerprint;->createSession\\(IIL"\n'
+        '                      r"android/hardware/biometrics/fingerprint/ISessionCallback;\\)"\n'
+        '                      r"L(?:android|vendor/honor)/hardware/biometrics/fingerprint/ISession;$"'
+    )
+    if old7 in s7:
+        s7 = s7.replace(old7, new7, 1)
+        with open(p7, "w", encoding="utf-8") as f:
+            f.write(s7)
+        print("Patched guest_fp_own.py (Honor IFingerprint)")
+
+
 def main(oneos_root):
     shutil.copy2(
         os.path.join(HERE, "honor_guards.py"),
