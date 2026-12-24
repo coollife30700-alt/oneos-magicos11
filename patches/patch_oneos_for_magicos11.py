@@ -239,6 +239,32 @@ def patch_jumbo_matchers(oneos_root):
         print("Patched guest_storage_guards.py (Honor UserDataPreparer)")
 
 
+    # 5) guest_no_apex_installs.py: guard Honor's HEP methods (getInstalledHep, installHep, uninstallHep)
+    p5 = os.path.join(oneos_root, "switcher", "patches", "guest_no_apex_installs.py")
+    with open(p5, "r", encoding="utf-8") as f:
+        s5 = f.read()
+    old5_early = '    if sig in RETURN_FALSE:\n        return 2, head + log + ["    const/4 v0, 0x0", "", "    return v0", ""]'
+    new5_early = '''    if sig in RETURN_FALSE:
+        return 2, head + log + ["    const/4 v0, 0x0", "", "    return v0", ""]
+    if sig == "getInstalledHep(I)Ljava/util/List;":
+        return 2, head + log + ["    invoke-static {}, Ljava/util/Collections;->emptyList()Ljava/util/List;", "", "    move-result-object v0", "", "    return-object v0", ""]
+    if sig in ("installHep(Ljava/lang/String;)I", "uninstallHep(Ljava/lang/String;I)I"):
+        return 2, head + log + ["    const/4 v0, -0x1", "", "    return v0", ""]'''
+    old5_loop = '    for line in lines:\n        if line.startswith(".method "):'
+    new5_loop = '''    for hsig in ("getInstalledHep(I)Ljava/util/List;", "installHep(Ljava/lang/String;)I", "uninstallHep(Ljava/lang/String;I)I"):
+        if hsig in impl and hsig not in targets:
+            targets = tuple(targets) + (hsig,)
+    for line in lines:
+        if line.startswith(".method "):'''
+    if old5_early in s5 and "getInstalledHep" not in s5:
+        s5 = s5.replace(old5_early, new5_early, 1)
+        assert old5_loop in s5, "missing method scan loop in guest_no_apex_installs.py"
+        s5 = s5.replace(old5_loop, new5_loop, 1)
+        with open(p5, "w", encoding="utf-8") as f:
+            f.write(s5)
+        print("Patched guest_no_apex_installs.py (Honor HEP methods)")
+
+
 def main(oneos_root):
     shutil.copy2(
         os.path.join(HERE, "honor_guards.py"),
