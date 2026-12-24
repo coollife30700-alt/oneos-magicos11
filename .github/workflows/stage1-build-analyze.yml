@@ -95,8 +95,18 @@ jobs:
           else
             echo "=== Quick 1MB probe at 200MB offset ==="
             curl -fSL --http1.1 -A "curl/8.13.0" --max-time 15 -r 200000000-201048575 -o /dev/null -w "Probe: code=%{http_code} size=%{size_download} speed=%{speed_download}\n" "$OTA_URL"
-            echo "=== Downloading $OTA_URL via aria2c (HTTP/1.1) ==="
-            aria2c -U "curl/8.13.0" -x 8 -s 8 -k 20M --max-tries=10 --retry-wait=3 --continue=true --summary-interval=15 -o update_full_base.zip "$OTA_URL"
+            echo "=== Downloading $OTA_URL via aria2c with auto-resume (HTTP/1.1) ==="
+            for attempt in $(seq 1 15); do
+              if aria2c -U "curl/8.13.0" -x 4 -s 4 -k 20M --max-tries=5 --retry-wait=5 --timeout=30 --connect-timeout=15 --continue=true --summary-interval=15 -o update_full_base.zip "$OTA_URL"; then
+                break
+              fi
+              echo "aria2c interrupted on attempt $attempt; resuming in 5s..."
+              sleep 5
+              if [ "$attempt" -eq 15 ]; then
+                echo "ERROR: aria2c failed after 15 resume attempts" >&2
+                exit 1
+              fi
+            done
           fi
           ls -lh update_full_base.zip
           ACTUAL_SHA256=$(sha256sum update_full_base.zip | awk '{print $1}')
