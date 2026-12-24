@@ -1,0 +1,293 @@
+name: Stage 1 - Build MagicOS 11 GSI & Analyze for OneOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      ota_url:
+        description: "Direct URL to Honor MagicOS 11 update_full_base.zip"
+        required: true
+        default: "https://update.hihonorcdn.com/TDS/data/bl/files/v942015/f1/full/update_full_base.zip"
+      build_name:
+        description: "MysticGSI output build name"
+        required: true
+        default: "MagicOS11_PTPN49"
+      upload_image:
+        description: "Compress and upload raw MysticGSI image to GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner (keep Android build-tools & platforms)
+        run: |
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /usr/local/lib/android/sdk/ndk \
+            /usr/local/lib/android/sdk/ndk-bundle \
+            /usr/local/lib/android/sdk/system-images \
+            /usr/local/lib/android/sdk/emulator \
+            /usr/local/lib/android/sdk/cmake \
+            /usr/local/share/chromium \
+            /usr/local/share/edge_driver \
+            /usr/local/share/gecko_driver \
+            /usr/local/share/chromedriver-linux64 \
+            /opt/az \
+            /usr/share/swift \
+            /usr/local/julia* || true
+          sudo docker system prune -af || true
+          df -h /
+
+      - name: Install build & analysis dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            python3 python3-venv python3-pip \
+            curl aria2 openssl patch ca-certificates \
+            libarchive-tools e2fsprogs erofs-utils \
+            zip unzip pigz jq llvm binutils-aarch64-linux-gnu \
+            p7zip-full
+
+      - name: Clone OneOS and MysticGSI
+        run: |
+          git clone --depth 1 https://github.com/fahadalijaved/OneOS.git OneOS
+          git clone --depth 1 https://github.com/MysticGSI/mysticgsi.git OneOS/mysticgsi
+          python3 -m venv OneOS/mysticgsi/.venv
+          OneOS/mysticgsi/.venv/bin/pip install --upgrade pip
+          OneOS/mysticgsi/.venv/bin/pip install -r OneOS/mysticgsi/requirements.txt
+
+      - name: Patch payload-stream.py with Honor CDN User-Agent
+        run: |
+          python3 - <<'PY'
+          p = "OneOS/scripts/payload-stream.py"
+          with open(p, "r", encoding="utf-8") as f:
+              s = f.read()
+          s = s.replace(
+              'headers={"Range": f"bytes={start}-{end}"}',
+              'headers={"Range": f"bytes={start}-{end}", "User-Agent": "curl/8.13.0"}',
+          )
+          s = s.replace(
+              'urllib.request.Request(url, method="HEAD")',
+              'urllib.request.Request(url, method="HEAD", headers={"User-Agent": "curl/8.13.0"})',
+          )
+          with open(p, "w", encoding="utf-8") as f:
+              f.write(s)
+          print("Patched payload-stream.py successfully.")
+          PY
+
+      - name: Stream-extract MagicOS 11 partitions from Honor CDN
+        env:
+          OTA_URL: ${{ inputs.ota_url }}
+        run: |
+          mkdir -p images
+          OneOS/mysticgsi/.venv/bin/python OneOS/scripts/payload-stream.py \
+            "$OTA_URL" \
+            images \
+            system,system_ext,product,product_h,preas,odm,vendor
+          ls -lh images
+          df -h /
+
+      - name: Build MagicOS 11 GSI via MysticGSI (--type=magicos)
+        env:
+          BUILD_NAME: ${{ inputs.build_name }}
+        run: |
+          mkdir -p analysis
+          OneOS/mysticgsi/.venv/bin/python OneOS/scripts/mysticgsi-from-images.py \
+            --drop --no-debloat --type=magicos \
+            "$BUILD_NAME" \
+            images \
+            system,system_ext,product,product_h,preas,odm,vendor \
+            2>&1 | tee analysis/mysticgsi_build.log
+          ls -lh "OneOS/mysticgsi/out/$BUILD_NAME/"
+          df -h /
+
+      - name: Analyze MagicOS 11 image (ISA, classpaths, Honor jars, binaries)
+        env:
+          BUILD_NAME: ${{ inputs.build_name }}
+        run: |
+          set -euo pipefail
+          IMG=$(find "OneOS/mysticgsi/out/$BUILD_NAME" -maxdepth 2 -type f -name "*.img" | head -n 1)
+          echo "IMG=$IMG" | tee analysis/image_info.txt
+          ls -lh "$IMG" | tee -a analysis/image_info.txt
+          sha256sum "$IMG" | tee -a analysis/image_info.txt
+
+          mkdir -p analysis/extracted/framework analysis/extracted/bins analysis/extracted/etc analysis/extracted/vintf
+
+          # Dump helper using debugfs
+          dump_if_exists() {
+            local src="$1"
+            local dst="$2"
+            if debugfs -R "stat $src" "$IMG" 2>&1 | grep -q '^Inode:'; then
+              mkdir -p "$(dirname "$dst")"
+              debugfs -R "dump $src $dst" "$IMG" 2>/dev/null || true
+              echo "DUMPED: $src -> $dst ($(stat -c%s "$dst" 2>/dev/null || echo 0) bytes)"
+            fi
+          }
+
+          # Directory listings
+          for d in / /system /system/framework /system_ext /system_ext/framework /product /product/framework /product_h /product_h/framework /system/apex /system/etc/classpaths /system/etc/vintf /system_ext/etc/vintf /product/etc/vintf /product_h/etc/vintf; do
+            echo "=== LS $d ===" >> analysis/dir_listings.txt
+            debugfs -R "ls -l $d" "$IMG" >> analysis/dir_listings.txt 2>&1 || true
+          done
+
+          # Key props & classpaths
+          dump_if_exists /system/build.prop analysis/extracted/etc/system_build.prop
+          dump_if_exists /system/system_ext/etc/build.prop analysis/extracted/etc/system_ext_build.prop
+          dump_if_exists /system_ext/etc/build.prop analysis/extracted/etc/system_ext_build2.prop
+          dump_if_exists /system/product/etc/build.prop analysis/extracted/etc/product_build.prop
+          dump_if_exists /product/etc/build.prop analysis/extracted/etc/product_build2.prop
+          dump_if_exists /product_h/etc/build.prop analysis/extracted/etc/product_h_build.prop
+          dump_if_exists /system/product_h/etc/build.prop analysis/extracted/etc/product_h_build2.prop
+          dump_if_exists /system/etc/classpaths/systemserverclasspath.pb analysis/extracted/etc/systemserverclasspath.pb
+          dump_if_exists /system/etc/classpaths/bootclasspath.pb analysis/extracted/etc/bootclasspath.pb
+          dump_if_exists /system/etc/vintf/compatibility_matrix.device.xml analysis/extracted/vintf/cm_device.xml
+          dump_if_exists /system/etc/vintf/manifest.xml analysis/extracted/vintf/system_manifest.xml
+          dump_if_exists /system_ext/etc/vintf/manifest.xml analysis/extracted/vintf/system_ext_manifest.xml
+          dump_if_exists /product_h/etc/vintf/manifest.xml analysis/extracted/vintf/product_h_manifest.xml
+
+          # Key binaries for OneOS pins & ISA checks
+          dump_if_exists /system/bin/vold analysis/extracted/bins/vold
+          dump_if_exists /system/bin/surfaceflinger analysis/extracted/bins/surfaceflinger
+          dump_if_exists /system/lib64/service.incremental.so analysis/extracted/bins/service.incremental.so
+          dump_if_exists /system/bin/linker64 analysis/extracted/bins/linker64
+          dump_if_exists /system/lib64/libandroid_runtime.so analysis/extracted/bins/libandroid_runtime.so
+          dump_if_exists /system/lib64/libskia.so analysis/extracted/bins/libskia.so
+          dump_if_exists /system/lib64/libhwui.so analysis/extracted/bins/libhwui.so
+
+          # Check crashrecovery apex candidates
+          for apex in \
+            /system/apex/com.google.android.crashrecovery.apex \
+            /system/apex/com.android.crashrecovery.apex \
+            /system/apex/com.google.android.crashrecovery_compressed.apex \
+            /system/apex/com.android.crashrecovery.capex \
+            /system/apex/com.google.android.crashrecovery.capex; do
+            if debugfs -R "stat $apex" "$IMG" 2>&1 | grep -q '^Inode:'; then
+              echo "FOUND APEX: $apex" >> analysis/apex_info.txt
+              bn=$(basename "$apex")
+              dump_if_exists "$apex" "analysis/extracted/bins/$bn"
+            fi
+          done
+
+          # Dump services.jar, framework.jar, and Honor/Huawei/QTI service jars
+          for fdir in /system/framework /system_ext/framework /product/framework /product_h/framework /system/system_ext/framework; do
+            names=$(debugfs -R "ls -p $fdir" "$IMG" 2>/dev/null | awk -F/ 'NF>=6 {print $6}' | grep -E '\.jar$' || true)
+            for j in $names; do
+              case "$j" in
+                services.jar|framework.jar|*honor*|*Honor*|*hw*|*Hw*|*hn*|*Hn*|*magic*|*Magic*|*services*|*qti*|*QPerformance*|*telephony*)
+                  tag=$(echo "$fdir" | tr '/' '_' | sed 's/^_//')
+                  dump_if_exists "$fdir/$j" "analysis/extracted/framework/${tag}__${j}"
+                  ;;
+              esac
+            done
+          done
+
+          # Readable strings from systemserverclasspath.pb
+          if [ -f analysis/extracted/etc/systemserverclasspath.pb ]; then
+            strings analysis/extracted/etc/systemserverclasspath.pb > analysis/systemserverclasspath_strings.txt || true
+          fi
+
+          # SHA256 of extracted bins & framework jars
+          sha256sum analysis/extracted/bins/* analysis/extracted/framework/* > analysis/extracted_sha256.txt 2>/dev/null || true
+
+          # Check CPU ISA features (SVE/SVE2/SME) and surfaceflinger QTI composer symbol
+          python3 - <<'PY' > analysis/binary_checks.txt
+          import subprocess, glob, os
+          for binp in sorted(glob.glob("analysis/extracted/bins/*")):
+              if binp.endswith((".apex", ".capex")):
+                  continue
+              print(f"=== {os.path.basename(binp)} ===")
+              r = subprocess.run(["llvm-readelf", "-n", binp], capture_output=True, text=True)
+              for line in r.stdout.splitlines():
+                  if any(k in line.lower() for k in ("property", "bti", "pac", "sve", "sme", "aarch64")):
+                      print(" ", line)
+              if os.path.basename(binp) == "surfaceflinger":
+                  s = subprocess.run(["strings", binp], capture_output=True, text=True).stdout
+                  hits = [l for l in s.splitlines() if "IQtiComposer" in l or "qtiExecuteCommands" in l or "AIBinder_getExtension" in l]
+                  print("  SF QTI strings:", hits[:20])
+          PY
+
+          # Also run MysticGSI's own ISA checker on mounted image if possible
+          mkdir -p mnt_ro
+          if sudo mount -o ro,loop "$IMG" mnt_ro 2>/dev/null; then
+            OneOS/mysticgsi/.venv/bin/python - <<'PY' > analysis/isa_scan.txt 2>&1 || true
+          import sys
+          sys.path.insert(0, "OneOS/mysticgsi")
+          from tools.isa import find_cpu_features
+          res = find_cpu_features("mnt_ro")
+          print("find_cpu_features:", res)
+          PY
+            sudo umount mnt_ro || true
+          else
+            echo "Loop mount skipped" > analysis/isa_scan.txt
+          fi
+
+      - name: Test OneOS make-overlays.sh against MagicOS 11 GSI
+        env:
+          BUILD_NAME: ${{ inputs.build_name }}
+          ANDROID_HOME: /usr/local/lib/android/sdk
+        run: |
+          IMG=$(find "OneOS/mysticgsi/out/$BUILD_NAME" -maxdepth 2 -type f -name "*.img" | head -n 1)
+          mkdir -p analysis/overlays_out
+          set +e
+          sh OneOS/scripts/make-overlays.sh "$IMG" analysis/overlays_out 2>&1 | tee analysis/make_overlays.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          echo "make-overlays.sh exit code: $RC" | tee -a analysis/make_overlays.log
+          ls -lh analysis/overlays_out | tee -a analysis/make_overlays.log
+
+      - name: Upload Stage 1 analysis bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: magicos11-stage1-analysis
+          path: |
+            analysis/*.txt
+            analysis/*.log
+            analysis/extracted/etc/
+            analysis/extracted/vintf/
+            analysis/extracted/bins/vold
+            analysis/extracted/bins/surfaceflinger
+            analysis/extracted/bins/service.incremental.so
+            analysis/extracted/bins/*crashrecovery*
+            analysis/extracted/framework/
+            analysis/overlays_out/
+          retention-days: 14
+
+      - name: Compress and upload raw MagicOS 11 GSI to GitHub Release
+        if: inputs.upload_image
+        env:
+          BUILD_NAME: ${{ inputs.build_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          IMG=$(find "OneOS/mysticgsi/out/$BUILD_NAME" -maxdepth 2 -type f -name "*.img" | head -n 1)
+          # Free MysticGSI work dir before compressing
+          rm -rf OneOS/mysticgsi/work images || true
+          df -h /
+          mkdir -p release_assets
+          pigz -c -6 "$IMG" > "release_assets/OneOS_${BUILD_NAME}_raw.img.gz"
+          rm -f "$IMG"
+          cd release_assets
+          sha256sum "OneOS_${BUILD_NAME}_raw.img.gz" > "OneOS_${BUILD_NAME}_raw.img.gz.sha256"
+          # GitHub Release asset limit is 2 GiB -> split into 1800M chunks
+          split -b 1800M -d "OneOS_${BUILD_NAME}_raw.img.gz" "OneOS_${BUILD_NAME}_raw.img.gz.part"
+          rm -f "OneOS_${BUILD_NAME}_raw.img.gz"
+          ls -lh
+          TAG="stage1-magicos11-ptpn49"
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          git push origin ":refs/tags/$TAG" 2>/dev/null || true
+          gh release create "$TAG" \
+            --title "Stage 1 Raw MysticGSI: MagicOS 11 (PTP-N49 11.0.0.123)" \
+            --notes "Raw MysticGSI image built from Honor Magic7 Pro PTP-N49 11.0.0.123 (Android 17, SDK 37). Reassemble with: cat OneOS_${BUILD_NAME}_raw.img.gz.part* > OneOS_${BUILD_NAME}_raw.img.gz" \
+            --prerelease \
+            OneOS_${BUILD_NAME}_raw.img.gz.part* OneOS_${BUILD_NAME}_raw.img.gz.sha256
