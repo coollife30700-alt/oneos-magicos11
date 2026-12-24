@@ -178,6 +178,46 @@ fi
     print("Patched guest_prepare.sh")
 
 
+def patch_jumbo_matchers(oneos_root):
+    # 1) guest_power_guards.py: MagicOS services.jar uses const-string (not /jumbo) in PowerManagerService
+    p1 = os.path.join(oneos_root, "switcher", "patches", "guest_power_guards.py")
+    with open(p1, "r", encoding="utf-8") as f:
+        s1 = f.read()
+    old1 = r"""pattern = re.compile(r'const-string/jumbo (v\d+), "sys\.powerctl"')"""
+    new1 = r"""pattern = re.compile(r'const-string(?:/jumbo)? (v\d+), "sys\.powerctl"')"""
+    if old1 in s1:
+        s1 = s1.replace(old1, new1, 1)
+        with open(p1, "w", encoding="utf-8") as f:
+            f.write(s1)
+        print("Patched guest_power_guards.py (const-string optional /jumbo)")
+
+    # 2) guest_no_weaver.py: tolerate const-string vs const-string/jumbo in isSecureHwAvailable
+    p2 = os.path.join(oneos_root, "switcher", "patches", "guest_no_weaver.py")
+    with open(p2, "r", encoding="utf-8") as f:
+        s2 = f.read()
+    old2 = 'body = [x.strip() for x in lines[i + 1:e] if x.strip()]'
+    new2 = 'body = [x.strip().replace("const-string ", "const-string/jumbo ") for x in lines[i + 1:e] if x.strip()]'
+    if old2 in s2:
+        s2 = s2.replace(old2, new2, 1)
+        with open(p2, "w", encoding="utf-8") as f:
+            f.write(s2)
+        print("Patched guest_no_weaver.py (const-string optional /jumbo)")
+
+    # 3) guest_no_new_users.py: tolerate const-string vs const-string/jumbo in PRECREATE_STUB
+    p3 = os.path.join(oneos_root, "switcher", "patches", "guest_no_new_users.py")
+    with open(p3, "r", encoding="utf-8") as f:
+        s3 = f.read()
+    old3 = 'PRECREATE_STUB = ('
+    if old3 in s3 and 'replace("const-string ", "const-string/jumbo ")' not in s3:
+        s3 = s3.replace(
+            'if tuple(body) == PRECREATE_STUB:',
+            'if tuple(x.replace("const-string ", "const-string/jumbo ") for x in body) == PRECREATE_STUB:',
+        )
+        with open(p3, "w", encoding="utf-8") as f:
+            f.write(s3)
+        print("Patched guest_no_new_users.py (const-string optional /jumbo)")
+
+
 def main(oneos_root):
     shutil.copy2(
         os.path.join(HERE, "honor_guards.py"),
@@ -185,6 +225,7 @@ def main(oneos_root):
     )
     print("Copied honor_guards.py")
     patch_display_mode_specs(oneos_root)
+    patch_jumbo_matchers(oneos_root)
     patch_make_overlays(oneos_root)
     patch_guest_prepare(oneos_root)
 
