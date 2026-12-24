@@ -265,6 +265,64 @@ def patch_jumbo_matchers(oneos_root):
         print("Patched guest_no_apex_installs.py (Honor HEP methods)")
 
 
+    # 6) guest_app_id_offset.py: Honor MagicOS 11 AppIdSettingMap (HnReserveUidsHelper + retryNewUserIdLPw)
+    p6 = os.path.join(oneos_root, "switcher", "patches", "guest_app_id_offset.py")
+    with open(p6, "r", encoding="utf-8") as f:
+        s6 = f.read()
+    old6 = '''    if not code:
+        code = VIVO.fullmatch("\\n".join(instructions(lines[i + 2:end])))
+        if not code:
+            sys.exit(f"{rel}: acquireAndRegisterNewAppId is not the expected scan-then-append loop "
+                     "(index = mFirstAvailableAppId - 10000, bound 9999, -1 when full), nor vivo's form; not patched")
+        vivo(lines, i, end, code, rel)'''
+    new6 = '''    honor = False
+    if not code:
+        code = VIVO.fullmatch("\\n".join(instructions(lines[i + 2:end])))
+        if code:
+            vivo(lines, i, end, code, rel)
+        else:
+            body_text = "\\n".join(lines[i + 2:end])
+            if ("HnReserveUidsHelper;->getReservedUidForPackage(Ljava/lang/Object;)I" in body_text
+                    and "->mFirstAvailableAppId:I" in body_text
+                    and "->retryNewUserIdLPw(Lcom/android/server/pm/SettingBase;)I" in body_text):
+                honor = True
+                # Disable Honor reserved UID lookup (< 15000) and full-table retryNewUserIdLPw fallback
+                res_re = re.compile(r"invoke-virtual \\{[vp]\\d+, [vp]\\d+\\}, Lcom/android/server/pm/HnReserveUidsHelper;->getReservedUidForPackage\\(Ljava/lang/Object;\\)I")
+                retry_re = re.compile(r"invoke-direct \\{[vp]\\d+, [vp]\\d+\\}, Lcom/android/server/pm/AppIdSettingMap;->retryNewUserIdLPw\\(Lcom/android/server/pm/SettingBase;\\)I")
+                for k in range(i + 2, end):
+                    if res_re.search(lines[k]):
+                        lines[k] = "    # OneOS: skip Honor reserved UIDs (< 15000)"
+                        for k2 in range(k + 1, min(k + 5, end)):
+                            mr = re.match(r"^(\\s*)move-result ([vp]\\d+)$", lines[k2])
+                            if mr:
+                                lines[k2] = f"{mr.group(1)}const/4 {mr.group(2)}, -0x1"
+                                break
+                    elif retry_re.search(lines[k]):
+                        lines[k] = "    # OneOS: never rescan below 15000 when full"
+                        for k2 in range(k + 1, min(k + 5, end)):
+                            mr = re.match(r"^(\\s*)move-result ([vp]\\d+)$", lines[k2])
+                            if mr:
+                                lines[k2] = f"{mr.group(1)}const/4 {mr.group(2)}, -0x1"
+                                break
+                print(f"{rel}: Honor MagicOS 11 form: reserved UIDs & retryNewUserIdLPw disabled", file=sys.stderr)
+            else:
+                sys.exit(f"{rel}: acquireAndRegisterNewAppId is not the expected scan-then-append loop "
+                         "(index = mFirstAvailableAppId - 10000, bound 9999, -1 when full), nor vivo's form; not patched")'''
+    old6_print = '''    else:
+        print(f"{rel}: loop index {code['i']} from mFirstAvailableAppId, size {code['size']}, "
+              f"returns {code['r1']} / {code['r2']} / -1 in {code['m']}", file=sys.stderr)'''
+    new6_print = '''    elif not honor:
+        print(f"{rel}: loop index {code['i']} from mFirstAvailableAppId, size {code['size']}, "
+              f"returns {code['r1']} / {code['r2']} / -1 in {code['m']}", file=sys.stderr)'''
+    if old6 in s6 and "HnReserveUidsHelper" not in s6:
+        s6 = s6.replace(old6, new6, 1)
+        assert old6_print in s6, "missing print anchor in guest_app_id_offset.py"
+        s6 = s6.replace(old6_print, new6_print, 1)
+        with open(p6, "w", encoding="utf-8") as f:
+            f.write(s6)
+        print("Patched guest_app_id_offset.py (Honor MagicOS 11)")
+
+
 def main(oneos_root):
     shutil.copy2(
         os.path.join(HERE, "honor_guards.py"),
