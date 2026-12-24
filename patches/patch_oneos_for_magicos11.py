@@ -218,6 +218,27 @@ def patch_jumbo_matchers(oneos_root):
         print("Patched guest_no_new_users.py (const-string optional /jumbo)")
 
 
+    # 4) guest_storage_guards.py: MagicOS UserDataPreparer calls HwPackageManagerServiceUtils.reportPmsPrepareUserDataFailed
+    p4 = os.path.join(oneos_root, "switcher", "patches", "guest_storage_guards.py")
+    with open(p4, "r", encoding="utf-8") as f:
+        s4 = f.read()
+    old4 = '    if wipes != 1:\n        sys.exit(f"UserDataPreparer: expected one rebootPromptAndWipeUserData call, found {wipes}")'
+    new4 = '''    if wipes == 0:
+        hw_wipe = re.compile(r"^(\\s*)invoke-static \\{[vp]\\d+\\}, Lcom/android/server/pm/HwPackageManagerServiceUtils;->reportPmsPrepareUserDataFailed\\(Landroid/content/Context;\\)V$")
+        for i, line in enumerate(lines):
+            hm = hw_wipe.match(line)
+            if hm:
+                lines[i] = f"{hm.group(1)}# OneOS: Honor reportPmsPrepareUserDataFailed blocked"
+                wipes += 1
+    if wipes != 1:
+        sys.exit(f"UserDataPreparer: expected one rebootPromptAndWipeUserData call, found {wipes}")'''
+    if old4 in s4 and "reportPmsPrepareUserDataFailed" not in s4:
+        s4 = s4.replace(old4, new4, 1)
+        with open(p4, "w", encoding="utf-8") as f:
+            f.write(s4)
+        print("Patched guest_storage_guards.py (Honor UserDataPreparer)")
+
+
 def main(oneos_root):
     shutil.copy2(
         os.path.join(HERE, "honor_guards.py"),
