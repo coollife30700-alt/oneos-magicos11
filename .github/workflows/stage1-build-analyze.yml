@@ -3,18 +3,22 @@ name: Stage 1 - Build MagicOS 11 GSI & Analyze for OneOS
 on:
   workflow_dispatch:
     inputs:
+      ota_url:
+        description: "Direct URL to Honor MagicOS 11 update_full_base.zip (leave empty to use ota_release_tag)"
+        required: false
+        default: "https://update.hihonorcdn.com/TDS/data/bl/files/v964744/f1/full/update_full_base.zip"
       ota_release_tag:
-        description: "GitHub Release tag containing split update_full_base.zip.part* chunks"
-        required: true
-        default: "ota-ptp-n49-11.0.0.123"
+        description: "Fallback GitHub Release tag containing split update_full_base.zip.part* chunks"
+        required: false
+        default: ""
       expected_sha256:
-        description: "Expected SHA-256 of reassembled update_full_base.zip"
+        description: "Expected SHA-256 of update_full_base.zip"
         required: true
-        default: "2ef3c24f0cb29ed7e4f055b2f3520b085b53e95ca2fe95d9c20f096c189a9531"
+        default: "f864a3f62f5bdc893168130bee2d581f72f61e5d97857c78e5a689521fd88d3f"
       build_name:
         description: "MysticGSI output build name"
         required: true
-        default: "MagicOS11_PTPN49"
+        default: "MagicOS11_Magic7Pro_1100125"
       upload_image:
         description: "Compress and upload raw MysticGSI image to GitHub Release"
         type: boolean
@@ -72,22 +76,32 @@ jobs:
           OneOS/mysticgsi/.venv/bin/pip install --upgrade pip
           OneOS/mysticgsi/.venv/bin/pip install -r OneOS/mysticgsi/requirements.txt
 
-      - name: Download split MagicOS 11 OTA from GitHub Release and extract target partitions
+      - name: Download MagicOS 11 OTA and extract target partitions
         env:
+          OTA_URL: ${{ inputs.ota_url }}
           OTA_TAG: ${{ inputs.ota_release_tag }}
           EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p images tmp_payload ota_parts
-          gh release download "$OTA_TAG" --pattern "update_full_base.zip.part*" --dir ota_parts
-          ls -lh ota_parts
-          cat ota_parts/update_full_base.zip.part* > update_full_base.zip
-          rm -rf ota_parts
+          mkdir -p images tmp_payload
+          if [ -n "$OTA_TAG" ]; then
+            echo "Downloading split OTA from GitHub Release $OTA_TAG..."
+            mkdir -p ota_parts
+            gh release download "$OTA_TAG" --pattern "update_full_base.zip.part*" --dir ota_parts
+            ls -lh ota_parts
+            cat ota_parts/update_full_base.zip.part* > update_full_base.zip
+            rm -rf ota_parts
+          else
+            echo "=== Quick 1MB probe at 200MB offset ==="
+            curl -fSL --http1.1 -A "curl/8.13.0" --max-time 15 -r 200000000-201048575 -o /dev/null -w "Probe: code=%{http_code} size=%{size_download} speed=%{speed_download}\n" "$OTA_URL"
+            echo "=== Downloading $OTA_URL via aria2c (HTTP/1.1) ==="
+            aria2c -U "curl/8.13.0" -x 8 -s 8 -k 20M --max-tries=10 --retry-wait=3 --continue=true --summary-interval=15 -o update_full_base.zip "$OTA_URL"
+          fi
           ls -lh update_full_base.zip
           ACTUAL_SHA256=$(sha256sum update_full_base.zip | awk '{print $1}')
           echo "SHA256: $ACTUAL_SHA256"
-          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+          if [ -n "$EXPECTED_SHA256" ] && [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
             echo "ERROR: SHA256 mismatch! Expected $EXPECTED_SHA256" >&2
             exit 1
           fi
