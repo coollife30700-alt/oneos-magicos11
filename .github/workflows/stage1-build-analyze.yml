@@ -6,11 +6,11 @@ on:
       ota_url:
         description: "Direct URL to Honor MagicOS 11 update_full_base.zip (leave empty to use ota_release_tag)"
         required: false
-        default: "https://update.hihonorcdn.com/TDS/data/bl/files/v964744/f1/full/update_full_base.zip"
-      ota_release_tag:
-        description: "Fallback GitHub Release tag containing split update_full_base.zip.part* chunks"
-        required: false
         default: ""
+      ota_release_tag:
+        description: "GitHub Release tag containing split update_full_base.zip.part* chunks"
+        required: false
+        default: "ota-magic7pro-11.0.0.125"
       expected_sha256:
         description: "Expected SHA-256 of update_full_base.zip"
         required: true
@@ -118,6 +118,8 @@ jobs:
           unzip -j update_full_base.zip payload.bin -d tmp_payload
           rm -f update_full_base.zip
           ls -lh tmp_payload/payload.bin
+          # Allow hyphenated Qualcomm/Honor partition names (e.g. vm-bootsys, vm-htee)
+          sed -i 's/\[A-Za-z0-9_\]+/[A-Za-z0-9_-]+/g' OneOS/mysticgsi/tools/extractor/formats/payload.py
           OneOS/mysticgsi/.venv/bin/python - <<'PY'
           import sys
           sys.path.insert(0, "OneOS/mysticgsi")
