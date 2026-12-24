@@ -3,10 +3,14 @@ name: Stage 1 - Build MagicOS 11 GSI & Analyze for OneOS
 on:
   workflow_dispatch:
     inputs:
-      ota_url:
-        description: "Direct URL to Honor MagicOS 11 update_full_base.zip"
+      ota_release_tag:
+        description: "GitHub Release tag containing split update_full_base.zip.part* chunks"
         required: true
-        default: "https://update.hihonorcdn.com/TDS/data/bl/files/v942015/f1/full/update_full_base.zip"
+        default: "ota-ptp-n49-11.0.0.123"
+      expected_sha256:
+        description: "Expected SHA-256 of reassembled update_full_base.zip"
+        required: true
+        default: "2ef3c24f0cb29ed7e4f055b2f3520b085b53e95ca2fe95d9c20f096c189a9531"
       build_name:
         description: "MysticGSI output build name"
         required: true
@@ -68,24 +72,25 @@ jobs:
           OneOS/mysticgsi/.venv/bin/pip install --upgrade pip
           OneOS/mysticgsi/.venv/bin/pip install -r OneOS/mysticgsi/requirements.txt
 
-      - name: Download Honor MagicOS 11 OTA and extract target partitions
+      - name: Download split MagicOS 11 OTA from GitHub Release and extract target partitions
         env:
-          OTA_URL: ${{ inputs.ota_url }}
+          OTA_TAG: ${{ inputs.ota_release_tag }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p images tmp_payload
-          echo "=== Diagnostic: 2MB HTTP/1.1 test ==="
-          curl -v --http1.1 -A "curl/8.13.0" -r 0-2097151 -o /dev/null "$OTA_URL" 2>&1 | tail -n 30 || true
-          echo "=== Downloading $OTA_URL via aria2c (HTTP/1.1) ==="
-          if ! aria2c -U "curl/8.13.0" -x 8 -s 8 -k 20M --max-tries=10 --retry-wait=3 --continue=true --summary-interval=15 -o update_full_base.zip "$OTA_URL"; then
-            echo "aria2c failed, falling back to curl --http1.1 resume loop..."
-            for attempt in $(seq 1 20); do
-              curl --http1.1 -fSL -C - --retry 5 --retry-delay 3 -A "curl/8.13.0" -o update_full_base.zip "$OTA_URL" && break
-              echo "curl attempt $attempt interrupted; resuming..."
-              sleep 3
-            done
-          fi
+          mkdir -p images tmp_payload ota_parts
+          gh release download "$OTA_TAG" --pattern "update_full_base.zip.part*" --dir ota_parts
+          ls -lh ota_parts
+          cat ota_parts/update_full_base.zip.part* > update_full_base.zip
+          rm -rf ota_parts
           ls -lh update_full_base.zip
+          ACTUAL_SHA256=$(sha256sum update_full_base.zip | awk '{print $1}')
+          echo "SHA256: $ACTUAL_SHA256"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "ERROR: SHA256 mismatch! Expected $EXPECTED_SHA256" >&2
+            exit 1
+          fi
           unzip -j update_full_base.zip payload.bin -d tmp_payload
           rm -f update_full_base.zip
           ls -lh tmp_payload/payload.bin
