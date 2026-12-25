@@ -125,6 +125,26 @@ fi
     assert old_g_sum in s, "missing guards.txt vivo sha256sum"
     s = s.replace(old_g_sum, new_g_sum, 1)
 
+    # 4) SurfaceFlinger: Honor MagicOS 11 (Magic7 Pro 11.0.0.125, sha1[:12]=0351adc04ff2)
+    # 0x6281d4: bl AIBinder_getExtension; 0x6281fc: ldr x8, [sp, #0x20];
+    # 0x628200: cbz x8, 0x628250 (+0x50, bytes 880200b4) -> b 0x628250 (14000014)
+    # skips 0x62820c bl IQtiComposer3Client::fromBinder and falls back to plain IComposerClient.
+    old_sf = 'if off is None:\n    sys.exit("surfaceflinger: unexpected build, not patching")'
+    new_sf = '''HONOR_SF_SITES = {"0351adc04ff2": (0x628200, "880200b4", "14000014")}
+hsf = HONOR_SF_SITES.get(hashlib.sha1(data).hexdigest()[:12])
+if hsf:
+    hoff, hold, hnew = hsf
+    if data[hoff:hoff + 4] != bytes.fromhex(hold):
+        sys.exit("surfaceflinger: unexpected bytes at %#x (Honor QTI), not patching" % hoff)
+    data[hoff:hoff + 4] = bytes.fromhex(hnew)
+    open(dst, "wb").write(data)
+    print("built %s (Honor MagicOS 11 QTI composer client skipped at %#x)" % (dst, hoff))
+    sys.exit(0)
+if off is None:
+    sys.exit("surfaceflinger: unexpected build, not patching")'''
+    assert old_sf in s, "missing surfaceflinger off is None anchor in make-overlays.sh"
+    s = s.replace(old_sf, new_sf, 1)
+
     with open(p, "w", encoding="utf-8") as f:
         f.write(s)
     print("Patched make-overlays.sh")
@@ -342,6 +362,18 @@ def patch_jumbo_matchers(oneos_root):
         with open(p7, "w", encoding="utf-8") as f:
             f.write(s7)
         print("Patched guest_fp_own.py (Honor IFingerprint)")
+
+    # 8) guest_no_native_services.py: Honor MagicOS 11 calls ProcessList;->startProcessLocked directly
+    p8 = os.path.join(oneos_root, "switcher", "patches", "guest_no_native_services.py")
+    with open(p8, "r", encoding="utf-8") as f:
+        s8 = f.read()
+    old8 = 'START = re.compile(r"^\\s*invoke-virtual(/range)? \\{([^}]*)\\}, Lcom/android/server/am/ActivityManagerService;->"'
+    new8 = 'START = re.compile(r"^\\s*invoke-virtual(/range)? \\{([^}]*)\\}, Lcom/android/server/am/(?:ActivityManagerService|ProcessList);->"'
+    if old8 in s8:
+        s8 = s8.replace(old8, new8, 1)
+        with open(p8, "w", encoding="utf-8") as f:
+            f.write(s8)
+        print("Patched guest_no_native_services.py (Honor ProcessList.startProcessLocked)")
 
 
 def main(oneos_root):
