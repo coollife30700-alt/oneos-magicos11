@@ -202,7 +202,7 @@ def patch_artwork_framing(oneos_root):
         p,
         "        SystemFamily.MOTOROLA -> if (wide) Heading(0f, .31f, .98f, .79f) else Heading(0f, .42f, 1f, .73f)",
         "        SystemFamily.MOTOROLA -> if (wide) Heading(0f, .31f, .98f, .79f) else Heading(0f, .42f, 1f, .73f)\n"
-        "        SystemFamily.MAGICOS -> if (wide) Heading(.21f, .26f, .79f, .34f) else Heading(.19f, .24f, .81f, .30f)",
+        "        SystemFamily.MAGICOS -> if (wide) Heading(.15f, .18f, .85f, .58f) else Heading(.12f, .18f, .88f, .58f)",
         "SystemFamily.MAGICOS",
     )
 
@@ -242,6 +242,23 @@ def patch_stage_status(oneos_root):
 
 
 def patch_ui(oneos_root):
+    # Copy dedicated MagicOS 11 artwork drawables
+    art_src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "artwork")
+    res_dir = os.path.join(oneos_root, "app-android", "app", "src", "full", "res")
+    shutil.copy2(
+        os.path.join(art_src, "os_magicos.webp"),
+        os.path.join(res_dir, "drawable-nodpi", "os_magicos.webp"),
+    )
+    shutil.copy2(
+        os.path.join(art_src, "os_magicos_header.webp"),
+        os.path.join(res_dir, "drawable-nodpi", "os_magicos_header.webp"),
+    )
+    shutil.copy2(
+        os.path.join(art_src, "os_magicos_header.webp"),
+        os.path.join(res_dir, "drawable-w600dp-h480dp-nodpi", "os_magicos.webp"),
+    )
+    print("Copied MagicOS 11 artwork drawables (os_magicos.webp, os_magicos_header.webp)")
+
     p_art = os.path.join(
         oneos_root,
         "app-android", "app", "src", "full", "kotlin",
@@ -250,13 +267,19 @@ def patch_ui(oneos_root):
     replace_once(
         p_art,
         "        SystemFamily.MOTOROLA -> R.drawable.os_helloui\n",
-        "        SystemFamily.MOTOROLA -> R.drawable.os_helloui\n        SystemFamily.MAGICOS -> R.drawable.os_originos\n",
+        "        SystemFamily.MOTOROLA -> R.drawable.os_helloui\n        SystemFamily.MAGICOS -> R.drawable.os_magicos\n",
         "bind MAGICOS artwork",
     )
     replace_once(
         p_art,
+        "            R.drawable.os_helloui -> SystemFamily.MOTOROLA\n",
+        "            R.drawable.os_helloui -> SystemFamily.MOTOROLA\n            R.drawable.os_magicos -> SystemFamily.MAGICOS\n",
+        "bindArtwork MAGICOS family",
+    )
+    replace_once(
+        p_art,
         "            SystemFamily.MOTOROLA -> R.drawable.os_helloui_header\n",
-        "            SystemFamily.MOTOROLA -> R.drawable.os_helloui_header\n            SystemFamily.MAGICOS -> R.drawable.os_originos_header\n",
+        "            SystemFamily.MOTOROLA -> R.drawable.os_helloui_header\n            SystemFamily.MAGICOS -> R.drawable.os_magicos_header\n",
         "header MAGICOS artwork",
     )
 
@@ -273,10 +296,22 @@ def patch_ui(oneos_root):
     )
     replace_once(
         p_sys,
-        "            CatalogEntry(helloUi.name, helloUi, R.drawable.os_helloui, true).takeIf { available.any { it.id == helloUi.id } },",
-        "            CatalogEntry(magicOs.name, magicOs, R.drawable.os_originos, true).takeIf { available.any { it.id == magicOs.id } },\n"
-        "            CatalogEntry(helloUi.name, helloUi, R.drawable.os_helloui, true).takeIf { available.any { it.id == helloUi.id } },",
-        "CatalogEntry magicOs",
+        "            CatalogEntry(hyperGlobal.shortName, hyperGlobal, R.drawable.os_hyperos_global, true).takeIf { available.any { it.id == hyperGlobal.id } },",
+        "            CatalogEntry(magicOs.name, magicOs, R.drawable.os_magicos, available.any { it.id == magicOs.id }),\n"
+        "            CatalogEntry(hyperGlobal.shortName, hyperGlobal, R.drawable.os_hyperos_global, true).takeIf { available.any { it.id == hyperGlobal.id } },",
+        "CatalogEntry magicOs first",
+    )
+
+    p_car = os.path.join(
+        oneos_root,
+        "app-android", "app", "src", "full", "kotlin",
+        "com", "fahadali", "oneos", "ui", "CarouselSelection.kt",
+    )
+    replace_once(
+        p_car,
+        ".getOrDefault(SystemFamily.COLOROS)",
+        ".getOrDefault(SystemFamily.MAGICOS)",
+        "default carousel card MAGICOS",
     )
 
 

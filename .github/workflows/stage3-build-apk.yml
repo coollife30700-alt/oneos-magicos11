@@ -92,10 +92,9 @@ jobs:
           cp "$GUEST_APK" "manifests/$GUEST_SHA"
           gh release upload "$SETS_TAG" "manifests/$GUEST_SHA" --clobber
 
-          if ! grep -q "  OneOSGuest\.apk$" manifests/magicos11.sha256; then
-            echo "$GUEST_SHA  OneOSGuest.apk" >> manifests/magicos11.sha256
-            sort -k2 manifests/magicos11.sha256 -o manifests/magicos11.sha256
-          fi
+          sed -i '/  OneOSGuest\.apk$/d' manifests/magicos11.sha256
+          echo "$GUEST_SHA  OneOSGuest.apk" >> manifests/magicos11.sha256
+          sort -k2 manifests/magicos11.sha256 -o manifests/magicos11.sha256
           if ! grep -q "^$GUEST_SHA " manifests/magicos11.sizes.txt; then
             echo "$GUEST_SHA $GUEST_SZ" >> manifests/magicos11.sizes.txt
           fi
