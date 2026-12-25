@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  packages: read
 
 jobs:
   build-apk:
@@ -63,6 +64,8 @@ jobs:
       - name: Build and stage OneOSGuest.apk (guest_manager.apk)
         env:
           ANDROID_HOME: /usr/local/lib/android/sdk
+          GH_PACKAGES_USER: ${{ github.actor }}
+          GH_PACKAGES_TOKEN: ${{ github.token }}
         run: |
           sh OneOS/scripts/build-guest-manager.sh release
           ls -lh OneOS/switcher/assets/guest_manager.apk
@@ -119,6 +122,8 @@ jobs:
       - name: Build and verify OneOS Full Release APK
         env:
           ANDROID_HOME: /usr/local/lib/android/sdk
+          GH_PACKAGES_USER: ${{ github.actor }}
+          GH_PACKAGES_TOKEN: ${{ github.token }}
         run: |
           cd OneOS/app-android
           ./gradlew :app:assembleFullRelease --stacktrace
