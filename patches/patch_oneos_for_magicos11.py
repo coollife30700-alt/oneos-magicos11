@@ -400,6 +400,23 @@ def patch_jumbo_matchers(oneos_root):
             f.write(s9)
         print("Patched camera_public_ids.py (bump .locals when reg == v{locals-1})")
 
+    # 10) pixel_camera_native.py: Honor MagicOS 11 adds vendor ICameraService methods
+    # setCommand (23, void), getRequestQueueSize (24, status), isLightStrapCaseOn (25, status)
+    p10 = os.path.join(oneos_root, "switcher", "patches", "pixel_camera_native.py")
+    with open(p10, "r", encoding="utf-8") as f:
+        s10 = f.read()
+    old10a = '    "injectSessionParamsN", "notifyPrewarmId", "warmUp", "updateOutputConfigurations",'
+    new10a = '    "injectSessionParamsN", "notifyPrewarmId", "warmUp", "updateOutputConfigurations", "setCommand",'
+    old10b = '                     "queryDeviceState"}'
+    new10b = '                     "queryDeviceState", "getRequestQueueSize", "isLightStrapCaseOn"}'
+    if old10a in s10 and '"setCommand"' not in s10:
+        s10 = s10.replace(old10a, new10a, 1)
+        assert old10b in s10, "missing GUEST_ONLY_STATUS anchor in pixel_camera_native.py"
+        s10 = s10.replace(old10b, new10b, 1)
+        with open(p10, "w", encoding="utf-8") as f:
+            f.write(s10)
+        print("Patched pixel_camera_native.py (Honor ICameraService vendor methods)")
+
 
 def main(oneos_root):
     shutil.copy2(
