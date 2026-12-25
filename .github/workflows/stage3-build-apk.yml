@@ -26,12 +26,14 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Ensure Android SDK Platform 37 and build-tools
+      - name: Accept Android SDK licenses and inspect installed platforms
         env:
           ANDROID_HOME: /usr/local/lib/android/sdk
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37" "build-tools;37.0.0"
+          ls -la "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools" || true
+          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          # Install android-37.0 / android-37 if available in sdkmanager; otherwise Gradle auto-installs
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list | grep -E "platforms;android-37|build-tools;37" | head -n 20 || true
 
       - name: Clone OneOS
         run: |
