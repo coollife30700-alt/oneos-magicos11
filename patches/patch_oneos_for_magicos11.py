@@ -456,12 +456,49 @@ pass == 2 {
             fi
         done
     fi
+fi
+
+# Honor MagicOS 11: ZygoteInit.preloadSharedLibraries unconditionally calls
+# System.loadLibrary("qti_performance") inside try/catch(UnsatisfiedLinkError).
+# Without com.android.qperformance.apex (QPerformance.jar), libqti_performance.so's
+# JNI_OnLoad aborts zygote64 via __android_log_assert looking for com/qualcomm/qti/Performance.
+# Masking libqti_performance.so with a 0-byte file makes dlopen throw UnsatisfiedLinkError,
+# which ZygoteInit catches cleanly ("Couldn't load qti_performance") and continues booting.
+if [ -e "$ROOTFS/system/framework/services-magic.jar" ] && [ ! -d "$ROOTFS/apex/com.android.qperformance" ]; then
+    : > "$STAGE/empty_libqti_performance.so"
+    chmod 644 "$STAGE/empty_libqti_performance.so"
+    $BB chcon u:object_r:system_lib_file:s0 "$STAGE/empty_libqti_performance.so" 2>/dev/null || true
+    for _qp in "$ROOTFS/system/system_ext/lib64/libqti_performance.so" \
+               "$ROOTFS/system/system_ext/lib/libqti_performance.so" \
+               "$ROOTFS/system/lib64/libqti_performance.so" \
+               "$ROOTFS/system/lib/libqti_performance.so"; do
+        [ -f "$_qp" ] || continue
+        $BB umount -l "$_qp" 2>/dev/null || true
+        $BB mount --bind "$STAGE/empty_libqti_performance.so" "$_qp" &&
+            echo "Masked $_qp (MagicOS 11: no com.android.qperformance, avoids ZygoteInit SIGABRT)"
+    done
 fi'''
     s = s[:i0] + new_gld + s[i1:]
 
     with open(p, "w", encoding="utf-8") as f:
         f.write(s)
     print("Patched guest_prepare.sh")
+
+
+def patch_guest_props(oneos_root):
+    p = os.path.join(oneos_root, "switcher", "assets", "guest_props.sh")
+    with open(p, "r", encoding="utf-8") as f:
+        s = f.read()
+    old = 'if [ -f "$ROOTFS/system/system_ext/lib64/libqti_performance.so" ]; then'
+    new = 'if [ -f "$ROOTFS/system/system_ext/lib64/libqti_performance.so" ] && [ ! -e "$ROOTFS/system/framework/services-magic.jar" ]; then'
+    if new in s:
+        print("guest_props.sh already patched")
+        return
+    assert old in s, "missing libqti_performance.so check in guest_props.sh"
+    s = s.replace(old, new, 1)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(s)
+    print("Patched guest_props.sh (skip ro.boot.hardware=qcom on MagicOS 11)")
 
 
 def patch_oneos_switch(oneos_root):
@@ -722,6 +759,7 @@ def main(oneos_root):
     patch_jumbo_matchers(oneos_root)
     patch_make_overlays(oneos_root)
     patch_guest_prepare(oneos_root)
+    patch_guest_props(oneos_root)
     patch_oneos_switch(oneos_root)
 
 
