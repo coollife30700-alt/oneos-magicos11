@@ -198,6 +198,34 @@ fi
     print("Patched guest_prepare.sh")
 
 
+def patch_oneos_switch(oneos_root):
+    # Do not kill libtimer.so (used by S24 KDP/umhpipe rooting tool — sending SIGKILL
+    # triggers free_pipe_info+0x74/0xf4 kernel panic on exit).
+    p = os.path.join(oneos_root, "switcher", "assets", "oneos_switch.sh")
+    with open(p, "r", encoding="utf-8") as f:
+        s = f.read()
+    if "# OneOS-MagicOS11: keep libtimer.so alive" in s:
+        print("oneos_switch.sh already patched (libtimer.so)")
+        return
+
+    old_preflight = '''TT=$(timer_tools)
+if [ -n "$TT" ]; then'''
+    new_preflight = '''# OneOS-MagicOS11: keep libtimer.so alive (S24 KDP root helper panics in free_pipe_info if killed)
+TT=""
+if [ -n "$TT" ]; then'''
+    assert old_preflight in s, "missing preflight TT=$(timer_tools) in oneos_switch.sh"
+    s = s.replace(old_preflight, new_preflight, 1)
+
+    old_watcher = '            for tp in \\$($BB ls -ln /proc/[0-9]*/exe 2>/dev/null | $BB awk \'/ -> .*\\/libtimer[.]so( \\(deleted\\))?$/ { p = \\$0; sub(/^.*\\/proc\\//, \\"\\", p); sub(/\\/exe -> .*/, \\"\\", p); if (p ~ /^[0-9]+\\$/) print p }\'); do'
+    new_watcher = '            # OneOS-MagicOS11: keep libtimer.so alive in watcher too\n            for tp in ""; do [ -n "$tp" ] || continue'
+    assert old_watcher in s, "missing watcher libtimer.so loop in oneos_switch.sh"
+    s = s.replace(old_watcher, new_watcher, 1)
+
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(s)
+    print("Patched oneos_switch.sh (do not kill libtimer.so)")
+
+
 def patch_jumbo_matchers(oneos_root):
     # 1) guest_power_guards.py: MagicOS services.jar uses const-string (not /jumbo) in PowerManagerService
     p1 = os.path.join(oneos_root, "switcher", "patches", "guest_power_guards.py")
@@ -428,6 +456,7 @@ def main(oneos_root):
     patch_jumbo_matchers(oneos_root)
     patch_make_overlays(oneos_root)
     patch_guest_prepare(oneos_root)
+    patch_oneos_switch(oneos_root)
 
 
 if __name__ == "__main__":
