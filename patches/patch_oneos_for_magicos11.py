@@ -193,6 +193,272 @@ fi
     if old_ddc in s:
         s = s.replace(old_ddc, new_ddc, 1)
 
+    # 4) Guest linker config (EROFS APEX + per-APEX /linkerconfig/*/ld.config.txt + syslib fallback):
+    # MagicOS 11 APEX payloads are EROFS (so debugfs in make-overlays.sh skipped them and
+    # oneos-apex-requires.txt was never built), and Honor's com.android.art / com.android.runtime
+    # require libvndksupport.so which One UI 9's ld.config.txt no longer links into isolated APEX
+    # namespaces. Parse apex_manifest.pb directly from the mounted guest APEXes and patch every
+    # regular ld.config.txt under $ROOTFS/linkerconfig (slave of One UI's /linkerconfig).
+    old_gld_start = 'GLD="$ROOTFS/linkerconfig/ld.config.txt"\nif [ -f "$STAGE/oneos-apex-requires.txt" ] && [ -f "$STAGE/payload_loops" ] && [ -f "$GLD" ]; then'
+    old_gld_end = '        echo "!!! WARNING: guest linker config not made ($(head -c 300 "$STAGE/ld.config.guest.log" 2>/dev/null)); One UI\'s stays"\n    fi\nfi'
+    assert old_gld_start in s, "missing GLD start block in guest_prepare.sh"
+    assert old_gld_end in s, "missing GLD end block in guest_prepare.sh"
+    i0 = s.index(old_gld_start)
+    i1 = s.index(old_gld_end, i0) + len(old_gld_end)
+    new_gld = r'''GLD="$ROOTFS/linkerconfig/ld.config.txt"
+if [ -f "$STAGE/payload_loops" ] && [ -d "$ROOTFS/linkerconfig" ]; then
+    if $BB od -An -tx1 -v /dev/null >/dev/null 2>&1; then
+        _oneos_od() { $BB od -An -tx1 -v "$1"; }
+    elif /system/bin/od -An -tx1 -v /dev/null >/dev/null 2>&1; then
+        _oneos_od() { /system/bin/od -An -tx1 -v "$1"; }
+    else
+        _oneos_od() { od -An -tx1 -v "$1"; }
+    fi
+    : > "$STAGE/ld.config.guest.req"
+    while read -r _ap _rest; do
+        [ -n "$_ap" ] || continue
+        _pb="$ROOTFS/apex/$_ap/apex_manifest.pb"
+        if [ -f "$_pb" ]; then
+            _oneos_od "$_pb" 2>/dev/null | $BB awk '
+BEGIN {
+    h = "0123456789abcdef"
+    for (i = 0; i < 16; i++) {
+        hex[substr(h, i + 1, 1)] = i
+        hex[toupper(substr(h, i + 1, 1))] = i
+    }
+    n = 0
+}
+{
+    for (i = 1; i <= NF; i++) {
+        b[++n] = hex[substr($i, 1, 1)] * 16 + hex[substr($i, 2, 1)]
+    }
+}
+function rv(   r, m, x) {
+    r = 0; m = 1
+    while (pos <= n) {
+        x = b[pos++]
+        r += (x % 128) * m
+        if (x < 128) return r
+        m *= 128
+    }
+    return r
+}
+END {
+    pos = 1; name = ""; req = ""
+    while (pos <= n) {
+        k = rv()
+        fn = int(k / 8); wt = k % 8
+        if (wt == 0) { rv() }
+        else if (wt == 1) { pos += 8 }
+        else if (wt == 5) { pos += 4 }
+        else if (wt == 2) {
+            len = rv()
+            if (fn == 1 || fn == 8) {
+                s = ""
+                for (i = 0; i < len && pos <= n; i++) s = s sprintf("%c", b[pos++])
+                if (fn == 1) name = s
+                else if (s != "") req = req " " s
+            } else {
+                pos += len
+            }
+        } else break
+    }
+    if (name != "" && req != "") {
+        ns = name; gsub(/\./, "_", ns)
+        print name " " ns req
+    }
+}
+' >> "$STAGE/ld.config.guest.req"
+        elif [ -f "$STAGE/oneos-apex-requires.txt" ]; then
+            $BB awk -v a="$_ap" '$1 == a { print }' "$STAGE/oneos-apex-requires.txt" >> "$STAGE/ld.config.guest.req"
+        fi
+    done < "$STAGE/payload_loops"
+    echo "Guest linker reqs: $($BB wc -l < "$STAGE/ld.config.guest.req") APEX manifests parsed"
+    if [ -s "$STAGE/ld.config.guest.req" ]; then
+        echo "#syslibs" > "$STAGE/ld.config.guest.syslibs"
+        for _lib in $($BB awk '{ for (i = 3; i <= NF; i++) if (!seen[$i]++) print $i }' "$STAGE/ld.config.guest.req"); do
+            if [ -e "$ROOTFS/system/lib64/$_lib" ] || [ -e "$ROOTFS/system/lib/$_lib" ] || \
+               [ -e "$ROOTFS/system_ext/lib64/$_lib" ] || [ -e "$ROOTFS/product/lib64/$_lib" ]; then
+                echo "$_lib" >> "$STAGE/ld.config.guest.syslibs"
+            fi
+        done
+        for _cfg in "$ROOTFS/linkerconfig/ld.config.txt" "$ROOTFS/linkerconfig"/*/ld.config.txt; do
+            [ -f "$_cfg" ] && [ ! -L "$_cfg" ] || continue
+            $BB umount -l "$_cfg" 2>/dev/null || true
+            if [ "$_cfg" = "$GLD" ]; then
+                _out="$STAGE/ld.config.guest.txt"
+                _log="$STAGE/ld.config.guest.log"
+                _rel="ld.config.txt"
+            else
+                _rel="${_cfg#$ROOTFS/linkerconfig/}"
+                _tag="$(echo "$_rel" | $BB tr '/' '.')"
+                _out="$STAGE/ld.config.guest.$_tag"
+                _log="$STAGE/ld.config.guest.$_tag.log"
+            fi
+            if $BB awk '
+FNR == 1 { f++ }
+f == 1 {
+    lstr = ""
+    for (i = 3; i <= NF; i++) lstr = lstr " " $i
+    req_apex[$1] = req_apex[$1] lstr
+    req_ns[$2] = req_ns[$2] lstr
+    next
+}
+f == 2 {
+    if ($1 != "#syslibs") syslib[$1] = 1
+    next
+}
+f == 3 && FNR == 1 { pass = 1; sec = "" }
+f == 4 && FNR == 1 {
+    pass = 2; sec = ""
+    for (k in exists) {
+        split(k, a, SUBSEP); s = a[1]; ns = a[2]
+        rlist = ""
+        if (ns in req_ns) rlist = rlist req_ns[ns]
+        if ((s SUBSEP ns) in ns_apex && (ns_apex[s SUBSEP ns] in req_apex)) {
+            rlist = rlist req_apex[ns_apex[s SUBSEP ns]]
+        }
+        if (rlist == "") continue
+        n = split(rlist, libs, " ")
+        split("", seen_lib)
+        for (i = 1; i <= n; i++) {
+            lib = libs[i]
+            if (lib == "" || seen_lib[lib]++) continue
+            if ((s SUBSEP ns SUBSEP lib) in have) continue
+            best = ""; bc = 0
+            m = split(provs[s SUBSEP lib], ps, " ")
+            for (j = 1; j <= m; j++) {
+                if (ps[j] != ns && cnt[s SUBSEP lib SUBSEP ps[j]] > bc) {
+                    best = ps[j]; bc = cnt[s SUBSEP lib SUBSEP ps[j]]
+                }
+            }
+            if (best == "" && (lib in syslib)) {
+                cand = sysns[s]
+                if (cand == "") {
+                    if ((s SUBSEP "system") in exists) cand = "system"
+                    else if ((s SUBSEP "default") in exists) cand = "default"
+                }
+                if (cand != "" && cand != ns) best = cand
+            }
+            if (best == "") {
+                print "linker: [" s "] " ns ": no namespace provides " lib ", left out" > "/dev/stderr"
+                continue
+            }
+            if ((s SUBSEP ns SUBSEP best) in allowall) continue
+            addk = s SUBSEP ns SUBSEP best
+            if (addk in add) v = add[addk] ":" lib; else v = lib
+            add[addk] = v
+            if (!index(" " addp[s SUBSEP ns] " ", " " best " ")) {
+                addp[s SUBSEP ns] = addp[s SUBSEP ns] " " best
+            }
+            print "linker: [" s "] " ns " + " lib " from " best > "/dev/stderr"
+        }
+    }
+}
+/^\[[^]]*\]$/ { sec = substr($0, 2, length($0) - 2) }
+pass == 1 {
+    if (match($0, /^namespace\.[^.]+\./)) {
+        ns = substr($0, 11, RLENGTH - 11); exists[sec SUBSEP ns] = 1
+        rest = substr($0, RLENGTH + 1)
+        if (rest ~ /^search\.paths *\+?= */) {
+            v = rest; sub(/^search\.paths *\+?= */, "", v)
+            if (index(v, "/apex/")) {
+                ap = v; sub(/^.*\/apex\//, "", ap); sub(/\/.*$/, "", ap)
+                if (ap != "") ns_apex[sec SUBSEP ns] = ap
+            } else if (index(v, "/system/")) {
+                if (ns == "system" || !(sec in sysns) || (ns == "default" && sysns[sec] != "system")) {
+                    sysns[sec] = ns
+                }
+            }
+        } else if (rest ~ /^links *\+?= */) {
+            v = rest; sub(/^links *\+?= */, "", v)
+            links[sec SUBSEP ns] = links[sec SUBSEP ns] "," v ","
+            has_links[sec SUBSEP ns] = 1
+        } else if (rest ~ /^link\.[^.]+\.shared_libs *\+?= */) {
+            p = rest; sub(/^link\./, "", p); sub(/\..*/, "", p)
+            v = rest; sub(/^link\.[^.]+\.shared_libs *\+?= */, "", v)
+            has_shlibs[sec SUBSEP ns SUBSEP p] = 1
+            n = split(v, ls, ":")
+            for (i = 1; i <= n; i++) {
+                if (ls[i] == "") continue
+                have[sec SUBSEP ns SUBSEP ls[i]] = 1
+                if (!((sec SUBSEP ls[i] SUBSEP p) in cnt)) provs[sec SUBSEP ls[i]] = provs[sec SUBSEP ls[i]] " " p
+                cnt[sec SUBSEP ls[i] SUBSEP p]++
+            }
+        } else if (rest ~ /^link\.[^.]+\.allow_all_shared_libs *= *true/) {
+            p = rest; sub(/^link\./, "", p); sub(/\..*/, "", p)
+            allowall[sec SUBSEP ns SUBSEP p] = 1
+        }
+    }
+    next
+}
+pass == 2 {
+    line = $0
+    if (match($0, /^namespace\.[^.]+\./)) {
+        ns = substr($0, 11, RLENGTH - 11); rest = substr($0, RLENGTH + 1)
+        if (rest ~ /^links *= */ && ((sec SUBSEP ns) in addp)) {
+            n = split(addp[sec SUBSEP ns], ps, " "); newp = ""
+            for (i = 1; i <= n; i++) {
+                if (ps[i] == "" || index(links[sec SUBSEP ns], "," ps[i] ",") || index(newp, " " ps[i] " ")) continue
+                line = line "," ps[i]; newp = newp " " ps[i] " "
+            }
+            print line
+            for (i = 1; i <= n; i++) {
+                if (ps[i] == "") continue
+                k = sec SUBSEP ns SUBSEP ps[i]
+                if (!(k in has_shlibs) && !(k in done)) {
+                    print "namespace." ns ".link." ps[i] ".shared_libs = " add[k]
+                    done[k] = 1
+                }
+            }
+            next
+        }
+        if (rest ~ /^link\.[^.]+\.shared_libs *\+?= */) {
+            p = rest; sub(/^link\./, "", p); sub(/\..*/, "", p)
+            k = sec SUBSEP ns SUBSEP p
+            if ((k in add) && !(k in done)) {
+                if (line ~ /= *$/) line = line add[k]
+                else line = line ":" add[k]
+                done[k] = 1
+            }
+        }
+        if (!((sec SUBSEP ns) in has_links) && ((sec SUBSEP ns) in addp) && !((sec SUBSEP ns) in emitted_new)) {
+            print line
+            n = split(addp[sec SUBSEP ns], ps, " "); plist = ""
+            for (i = 1; i <= n; i++) if (ps[i] != "") plist = (plist == "" ? ps[i] : plist "," ps[i])
+            if (plist != "") print "namespace." ns ".links = " plist
+            for (i = 1; i <= n; i++) {
+                if (ps[i] == "") continue
+                k = sec SUBSEP ns SUBSEP ps[i]
+                if (!(k in done)) {
+                    print "namespace." ns ".link." ps[i] ".shared_libs = " add[k]
+                    done[k] = 1
+                }
+            }
+            emitted_new[sec SUBSEP ns] = 1
+            next
+        }
+    }
+    print line
+}
+' "$STAGE/ld.config.guest.req" "$STAGE/ld.config.guest.syslibs" "$_cfg" "$_cfg" > "$_out" 2> "$_log" &&
+               [ "$($BB wc -l < "$_out")" -ge "$($BB wc -l < "$_cfg")" ]; then
+                if $BB cmp -s "$_out" "$_cfg"; then
+                    [ "$_cfg" = "$GLD" ] && echo "Guest linker config ($_rel): One UI's covers the guest's APEX payloads"
+                else
+                    chmod 644 "$_out"
+                    $BB chcon "$(ls -Z "$_cfg" | $BB awk '{print $1}')" "$_out" 2>/dev/null || true
+                    $BB mount --bind "$_out" "$_cfg" &&
+                        echo "Guest linker config ($_rel): $($BB grep -c ' + ' "$_log") links added for the guest's APEX payloads ($_log)"
+                fi
+            else
+                echo "!!! WARNING: guest linker config ($_rel) not made ($(head -c 300 "$_log" 2>/dev/null)); One UI's stays"
+            fi
+        done
+    fi
+fi'''
+    s = s[:i0] + new_gld + s[i1:]
+
     with open(p, "w", encoding="utf-8") as f:
         f.write(s)
     print("Patched guest_prepare.sh")
