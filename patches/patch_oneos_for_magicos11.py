@@ -375,6 +375,31 @@ def patch_jumbo_matchers(oneos_root):
             f.write(s8)
         print("Patched guest_no_native_services.py (Honor ProcessList.startProcessLocked)")
 
+    # 9) camera_public_ids.py: MagicOS 11 extractCameraIdListLocked stores cameraId in v{locals-1};
+    # bump .locals by 1 when safe so we have a fresh scratch register.
+    p9 = os.path.join(oneos_root, "switcher", "patches", "camera_public_ids.py")
+    with open(p9, "r", encoding="utf-8") as f:
+        s9 = f.read()
+    old9 = '''    locals_m = re.search(r"\\.locals (\\d+)", body)
+    scratch = int(locals_m.group(1)) - 1
+    if scratch < 0 or f"v{scratch}" == reg:
+        sys.exit("camera_public_ids: no scratch register")'''
+    new9 = '''    locals_m = re.search(r"\\.locals (\\d+)", body)
+    locals_n = int(locals_m.group(1))
+    scratch = locals_n - 1
+    if scratch < 0 or f"v{scratch}" == reg:
+        if locals_n < 12:
+            body = body[:locals_m.start(1)] + str(locals_n + 1) + body[locals_m.end(1):]
+            m = list(ADD.finditer(body))[0]
+            scratch = locals_n
+        else:
+            sys.exit("camera_public_ids: no scratch register")'''
+    if old9 in s9:
+        s9 = s9.replace(old9, new9, 1)
+        with open(p9, "w", encoding="utf-8") as f:
+            f.write(s9)
+        print("Patched camera_public_ids.py (bump .locals when reg == v{locals-1})")
+
 
 def main(oneos_root):
     shutil.copy2(
