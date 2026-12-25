@@ -314,6 +314,141 @@ def patch_ui(oneos_root):
         "default carousel card MAGICOS",
     )
 
+    # Fix ACCESS_NETWORK_STATE SecurityException in ImageFetcher.online() and add automatic
+    # 5-part GitHub Release download for MagicOS 11 so "Download in OneOS" works in one tap!
+    p_fetch = os.path.join(
+        oneos_root,
+        "app-android", "app", "src", "full", "kotlin",
+        "com", "fahadali", "oneos", "session", "ImageFetcher.kt",
+    )
+    replace_once(
+        p_fetch,
+        '    fun sourceName(code: String): String = if (code == DownloadSources.SF) "SourceForge" else "Hugging Face"',
+        '    fun sourceName(code: String): String = when (code) {\n'
+        '        "gh" -> "GitHub"\n'
+        '        DownloadSources.SF -> "SourceForge"\n'
+        '        else -> "Hugging Face"\n'
+        '    }',
+        "ImageFetcher sourceName GitHub",
+    )
+    replace_once(
+        p_fetch,
+        '''    private fun online(app: Context): Boolean {
+        val cm = app.getSystemService(ConnectivityManager::class.java) ?: return true
+        return cm.activeNetwork != null
+    }''',
+        '''    private fun online(app: Context): Boolean = runCatching {
+        val cm = app.getSystemService(ConnectivityManager::class.java) ?: return true
+        cm.activeNetwork != null
+    }.getOrDefault(true)''',
+        "ImageFetcher online safe without ACCESS_NETWORK_STATE",
+    )
+    replace_once(
+        p_fetch,
+        '''        progress(Progress(Phase.PICKING, part.length(), image.gzBytes))
+        val order = pickSources(app, image, cancelled)
+        downloadFrom(app, image, part, order, cancelled, connections, progress)''',
+        '''        progress(Progress(Phase.PICKING, part.length(), image.gzBytes))
+        if (image.id == com.fahadali.oneos.core.model.Images.ID_MAGICOS11) {
+            downloadMagicOsParts(app, image, part, cancelled, connections, progress)
+        } else {
+            val order = pickSources(app, image, cancelled)
+            downloadFrom(app, image, part, order, cancelled, connections, progress)
+        }''',
+        "ImageFetcher MagicOS 11 multi-part download hook",
+    )
+    replace_once(
+        p_fetch,
+        "    private fun diskFull(app: Context, e: IOException): Boolean =",
+        '''    private fun downloadMagicOsParts(
+        app: Context, image: ImageRef, part: File,
+        cancelled: () -> Boolean, connections: MutableSet<HttpURLConnection>, progress: (Progress) -> Unit,
+    ) {
+        val base = "https://github.com/coollife30700-alt/oneos-magicos11/releases/download/stage1-magicos11-ptpn49/" +
+            "OneOS_MagicOS11_Magic7Pro_1100125_raw.img.gz."
+        val parts = listOf(
+            "part00" to 1_887_436_800L,
+            "part01" to 1_887_436_800L,
+            "part02" to 1_887_436_800L,
+            "part03" to 1_887_436_800L,
+            "part04" to 25_601_524L,
+        )
+        val meter = ByteMeter()
+        var lastPush = 0L
+        var partStart = 0L
+        for ((suffix, partLen) in parts) {
+            val partEnd = partStart + partLen
+            if (part.length() >= partEnd) {
+                partStart = partEnd
+                continue
+            }
+            var last: Exception? = null
+            var ok = false
+            for (attempt in 1..5) {
+                if (cancelled()) throw Failed("stopped")
+                val have = part.length()
+                val localOff = have - partStart
+                if (localOff >= partLen) { ok = true; break }
+                progress(Progress(Phase.DOWNLOADING, have, image.gzBytes, meter.speed(), meter.etaSeconds(image.gzBytes, have), "gh", false))
+                val c = java.net.URL(base + suffix).openConnection() as HttpURLConnection
+                c.connectTimeout = 30_000
+                c.readTimeout = 45_000
+                c.instanceFollowRedirects = true
+                if (localOff > 0L) c.setRequestProperty("Range", "bytes=$localOff-")
+                connections.add(c)
+                try {
+                    val code = c.responseCode
+                    if (localOff > 0L && code != HttpURLConnection.HTTP_PARTIAL) {
+                        throw IOException("HTTP $code on resume of $suffix")
+                    }
+                    if (localOff == 0L && code !in 200..299) {
+                        throw IOException("HTTP $code on $suffix")
+                    }
+                    var written = have
+                    java.io.RandomAccessFile(part, "rw").use { raf ->
+                        raf.seek(written)
+                        c.inputStream.use { inp ->
+                            val buf = ByteArray(1 shl 17)
+                            while (true) {
+                                if (cancelled()) throw Failed("stopped")
+                                val n = inp.read(buf)
+                                if (n < 0) break
+                                raf.write(buf, 0, n)
+                                written += n
+                                val now = SystemClock.elapsedRealtime()
+                                meter.add(now, written)
+                                if (now - lastPush >= 250 || written == partEnd) {
+                                    lastPush = now
+                                    progress(Progress(Phase.DOWNLOADING, written, image.gzBytes, meter.speed(), meter.etaSeconds(image.gzBytes, written), "gh", false))
+                                }
+                            }
+                        }
+                    }
+                    if (part.length() == partEnd) { ok = true; break }
+                    throw IOException("$suffix short read (${part.length() - partStart}/$partLen)")
+                } catch (e: Failed) {
+                    throw e
+                } catch (e: IOException) {
+                    if (cancelled()) throw Failed("stopped")
+                    if (diskFull(app, e)) throw Failed(AppText.get(R.string.job_fetch_disk_full))
+                    last = e
+                    try { Thread.sleep(2_000L * attempt) } catch (_: InterruptedException) { throw Failed("stopped") }
+                } finally {
+                    connections.remove(c)
+                    c.disconnect()
+                }
+            }
+            if (!ok) {
+                throw Failed(AppText.get(R.string.job_fetch_no_server, image.gzName, last?.message ?: "GitHub download failed ($suffix)"))
+            }
+            partStart = partEnd
+        }
+    }
+
+    private fun diskFull(app: Context, e: IOException): Boolean =''',
+        "ImageFetcher downloadMagicOsParts",
+    )
+
 
 def patch_root_scripts(oneos_root, gsi, set_entries):
     p_root = os.path.join(
